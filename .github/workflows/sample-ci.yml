@@ -1,0 +1,59 @@
+name: Sample CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    name: Django and maintenance tests (Python ${{ matrix.python }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
+    env:
+      DJANGO_SETTINGS_MODULE: tests.settings
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install dependencies
+        id: dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Compile and check Django
+        id: build
+        run: |
+          python -m compileall -q manage.py mysite tools tests
+          python manage.py check
+      - name: Run required offline scenarios
+        id: tests
+        run: bash ci/test-offline.sh "$RUNNER_TEMP/sample-reports"
+      - name: Record result for exact head
+        if: always()
+        env:
+          PYTHON_TARGET: ${{ matrix.python }}
+          INSTALL: ${{ steps.dependencies.outcome }}
+          BUILD: ${{ steps.build.outcome }}
+          TESTS: ${{ steps.tests.outcome }}
+        run: |
+          REPORT_DIR="$RUNNER_TEMP/sample-reports"
+          mkdir -p "$REPORT_DIR"
+          printf 'head=%s\npython=%s\ninstall=%s\nbuild=%s\ntests=%s\n' \
+            "$HEAD_SHA" "$PYTHON_TARGET" "$INSTALL" "$BUILD" "$TESTS" > "$REPORT_DIR/summary.txt"
+          cat "$REPORT_DIR/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: offline-python-${{ matrix.python }}-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/sample-reports
+          if-no-files-found: error
+          retention-days: 7

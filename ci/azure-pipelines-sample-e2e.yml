@@ -1,0 +1,79 @@
+# Install in a SEPARATE protected control repository (docs/lab.md).
+# Do not point a GitHub PR-triggered definition at this sample file.
+trigger: none
+pr: none
+
+parameters:
+- name: owner
+  type: string
+  default: Azure-Samples
+  values: [Azure-Samples, hossnrabbit]
+- name: prNumber
+  type: string
+  default: 'unset'
+- name: reviewedSha
+  type: string
+  default: unset
+
+stages:
+- stage: ProtectedLive
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'), eq(variables['Build.Reason'], 'Manual'))
+  jobs:
+  - deployment: RunReviewedDjango
+    timeoutInMinutes: 12
+    environment: identity-django-${{ parameters.owner }}
+    pool:
+      name: identity-django-${{ parameters.owner }}
+    variables:
+    - group: identity-django-${{ parameters.owner }}
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: none
+          - checkout: self
+            clean: true
+            persistCredentials: false
+          - bash: |
+              set -eu
+              python3 ci/lab/live.py --initialize --report "$(Pipeline.Workspace)/lab-results/live.xml"
+              python3 ci/lab/reviewed.py
+              # Lock and wheel set must have been produced for this manifest &
+              # runtime, then reviewed independently in a secret-free build.
+              lock="approved/$OWNER/$REVIEWED_SHA"
+              (cd "$CANDIDATE_DIR" && sha256sum requirements.txt | cut -d' ' -f1) | diff - "$lock/requirements.sha256"
+              /opt/identity-lab/sample-python -m venv "$(Pipeline.Workspace)/lab-venv"
+              "$(Pipeline.Workspace)/lab-venv/bin/python" -m pip --isolated install \
+                --no-index --no-deps --only-binary=:all: --require-hashes \
+                --find-links=/opt/identity-lab/wheels -r "$lock/requirements.lock"
+              "$(Pipeline.Workspace)/lab-venv/bin/python" -m pip check
+            displayName: Verify approved PR and locked sample dependencies
+            env:
+              OWNER: ${{ parameters.owner }}
+              PR_NUMBER: ${{ parameters.prNumber }}
+              REVIEWED_SHA: ${{ parameters.reviewedSha }}
+              CANDIDATE_DIR: $(Pipeline.Workspace)/reviewed-sample
+          - bash: |
+              set -eu
+              /opt/identity-lab/driver/bin/python ci/lab/live.py \
+                --candidate "$(Pipeline.Workspace)/reviewed-sample" \
+                --python "$(Pipeline.Workspace)/lab-venv/bin/python" \
+                --report "$(Pipeline.Workspace)/lab-results/live.xml"
+            displayName: Exercise Django delegated authorization and Graph
+            env:
+              LAB_TENANT_ID: $(LabTenantId)
+              LAB_CLIENT_ID: $(LabClientId)
+              LAB_CLIENT_SECRET: $(LabClientSecret)
+              LAB_USERNAME: $(LabUsername)
+              LAB_PASSWORD: $(LabPassword)
+              LAB_USER_OBJECT_ID: $(LabUserObjectId)
+          - task: PublishTestResults@2
+            condition: always()
+            inputs:
+              testResultsFormat: JUnit
+              testResultsFiles: '$(Pipeline.Workspace)/lab-results/live.xml'
+              failTaskOnFailedTests: true
+              failTaskOnMissingResultsFile: true
+              failTaskOnFailureToPublishResults: true
+              publishRunAttachments: false
+              testRunTitle: Protected Django lab
