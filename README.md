@@ -163,6 +163,9 @@ and how to add templates for this new view (and for the existing `index()` view)
 
 ## Contributing
 
+See the [dependency maintenance and validation guide](docs/maintenance-harness.md)
+for the sample's CI coverage, protected lab prerequisites, and updater procedure.
+
 If you find a bug in the sample, please raise the issue on [GitHub Issues](../../issues).
 
 If you'd like to contribute to this sample, see [CONTRIBUTING.MD](/CONTRIBUTING.md).

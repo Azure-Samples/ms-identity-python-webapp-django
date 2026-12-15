@@ -1,0 +1,157 @@
+name: Maintenance update
+
+on: workflow_dispatch
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: django-identity-updater
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      ((github.repository == 'Azure-Samples/ms-identity-python-webapp-django' && !github.event.repository.fork) ||
+       (github.repository == 'hossnrabbit/ms-identity-python-webapp-django' && github.event.repository.fork && vars.MAINTENANCE_FORK_TEST == 'true'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      ready: ${{ steps.plan.outputs.ready }}
+      digest: ${{ steps.plan.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rc=0
+          python tools/maintenance.py plan --output "$RUNNER_TEMP/plan.json" || rc=$?
+          jq . "$RUNNER_TEMP/plan.json" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+          if jq -e '.status == "update"' "$RUNNER_TEMP/plan.json" >/dev/null; then
+            echo "digest=$(sha256sum "$RUNNER_TEMP/plan.json" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: dependency-plan
+          path: ${{ runner.temp }}/plan.json
+          if-no-files-found: error
+
+  validate:
+    needs: plan
+    if: needs.plan.outputs.ready == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.8', '3.9', '3.10', '3.11', '3.12', '3.13', '3.14', '3.15']
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: dependency-plan
+          path: ${{ runner.temp }}
+      - name: Materialize and independently check the bounded manifest edit
+        env:
+          DIGEST: ${{ needs.plan.outputs.digest }}
+        run: |
+          echo "$DIGEST  $RUNNER_TEMP/plan.json" | sha256sum --check
+          python tools/maintenance.py apply --plan "$RUNNER_TEMP/plan.json"
+          python tools/maintenance.py validate --plan "$RUNNER_TEMP/plan.json"
+          test "$(git diff --name-only)" = requirements.txt
+          git diff --check
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test the actual candidate, without publisher or lab credentials
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip check
+          python manage.py check
+          python manage.py migrate --noinput
+          bash ci/test-offline.sh "$RUNNER_TEMP/candidate-results"
+      - if: always()
+        env:
+          RESULT: ${{ job.status }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/candidate-results"
+          printf 'base=%s\nresult=%s\n' "$GITHUB_SHA" "$RESULT" > "$RUNNER_TEMP/candidate-results/summary.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: candidate-python-${{ matrix.python }}
+          path: ${{ runner.temp }}/candidate-results
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, validate]
+    if: needs.plan.outputs.ready == 'true'
+    environment: maintenance-publisher
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: dependency-plan
+          path: ${{ runner.temp }}
+      - name: Reconstruct the validated candidate from the trusted base
+        env:
+          DIGEST: ${{ needs.plan.outputs.digest }}
+        run: |
+          echo "$DIGEST  $RUNNER_TEMP/plan.json" | sha256sum --check
+          python tools/maintenance.py apply --plan "$RUNNER_TEMP/plan.json"
+          python tools/maintenance.py validate --plan "$RUNNER_TEMP/plan.json"
+          test "$(git diff --name-only)" = requirements.txt
+          git diff --check
+          git config user.name "Sample maintenance automation"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -- requirements.txt
+          git commit -m "Update the Django identity helper" -m 'Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>'
+          CANDIDATE_SHA=$(git rev-parse HEAD) python tools/publisher-body.py > "$RUNNER_TEMP/body.md"
+      - name: Mint a repository-scoped installation token
+        id: app
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          client-id: ${{ vars.MAINTENANCE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MAINTENANCE_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Verify App, base and open PRs immediately before pushing
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          case "$GITHUB_REPOSITORY:$APP_SLUG" in
+            Azure-Samples/ms-identity-python-webapp-django:id4s-sample-maintenance-automation|hossnrabbit/ms-identity-python-webapp-django:id4s-sample-maintenance-automation-fork) ;;
+            *) echo "::error::Unexpected repository or publisher App"; exit 1 ;;
+          esac
+          test "$(git ls-remote --exit-code origin "refs/heads/$BASE" | cut -f1)" = "$GITHUB_SHA"
+          python tools/maintenance.py recheck --plan "$RUNNER_TEMP/plan.json"
+      - name: Push and open a PR only in this repository
+        if: steps.guard.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          branch="maintenance/identity-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          gh auth setup-git
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base "$BASE" --head "$branch" \
+            --title "Update the Django identity helper" --body-file "$RUNNER_TEMP/body.md" >> "$GITHUB_STEP_SUMMARY"
